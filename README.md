@@ -1,219 +1,265 @@
-<div align="center">
+# TickIt — Event Ticketing Platform
 
-# 🎟️ TickIt — Event Ticketing & QR Validation Platform
+A Django-based event ticketing platform with reservation management, QR-based ticket validation, and organizer tools.
 
-**A secure, concurrency-safe event ticketing platform with cart-based holds, per-ticket QR code generation, real-time check-in, and bulk VIP import.**
+## Overview
 
-Built with **Django 6.1**, **Jinja2**, **SQLite**, **Celery + Redis**, and a write-lock-first concurrency model — no overselling, no double-checkout, ever.
+TickIt allows event organizers to create events, manage ticket categories, and track attendance. Attendees can browse published events, reserve tickets, and complete purchases through a cart-based checkout system.
 
-[![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Django](https://img.shields.io/badge/Django-6.1-092E20?logo=django&logoColor=white)](https://www.djangoproject.com/)
-[![Tests](https://img.shields.io/badge/tests-61%20passing-brightgreen)](#testing)
-[![License](https://img.shields.io/badge/license-MIT-blue)](#license)
+The reservation system uses time-limited holds to manage ticket availability. Database transactions and write-lock-first operations are used to handle concurrent reservations and prevent inventory from being oversold.
 
-</div>
+Each purchased ticket receives a unique code and an associated QR code, which organizers can validate during event check-in.
 
----
+## Features
 
-## 💡 The Project Idea
+### User Management
+- User registration, login, and logout.
+- Separate Organizer and Attendee roles.
+- Role-based access control for organizer operations.
 
-Most DIY ticket sellers rely on spreadsheets, and on big days the race to grab tickets turns into a free-for-all: the cart shows a seat, the buyer pays, and somehow three people bought the same spot. **TickIt** fixes that by treating ticket inventory like a real-world reservation system.
+### Event Management
+- Create and manage venues and events.
+- Support for draft, published, and cancelled events.
+- Multiple ticket categories with separate pricing and allocation.
+- Capacity validation across venues, events, and ticket categories.
+- Public event listing for published events.
 
-The platform lets **organizers** publish events with tiered pricing, and lets **attendees** hold tickets in a cart before buying. Every hold is time-limited and concurrency-safe, so availability is always accurate — even when hundreds of buyers hammer the same event at once. On purchase, each ticket is minted with a **unique cryptographic code** and a **QR code image**, ready to be scanned at the door. Organizers can check in attendees one at a time or via a bulk QR scanner, and can bulk-import VIP guests by CSV.
+### Reservations and Checkout
+- Cart-based ticket reservations.
+- 10-minute reservation holds.
+- Automatic expiration of stale reservations.
+- Availability calculated using sold tickets and active reservations.
+- Transactional checkout that converts reservations into individual ticket records.
+- Protection against duplicate checkout and expired reservations.
 
-### 🎯 Core principles
+### Ticket Management
+- Unique ticket codes generated using Python's `secrets` module.
+- Individual QR code generation for every ticket.
+- Ticket dashboard for attendees.
+- Ticket status tracking: active, used, refunded, and cancelled.
 
-- **No overselling, ever** — availability is computed from `sold + active holds`, not just `sold`.
-- **Write-lock-first concurrency** — SQLite has no row locks, so we take the database write lock *before* reading availability to serialize competing buyers.
-- **One ticket = one admission** — a cart of quantity N produces N individually-coded tickets, each with its own QR.
-- **Enforced capacity chain** — venue capacity ≥ event allocation ≥ tier allocations, validated at the model level in both directions.
+### Check-in
+- QR code and ticket-code validation.
+- Single-ticket check-in.
+- Bulk check-in for multiple attendees.
+- Validation of ticket status to prevent repeated admissions.
 
----
+### Organizer Tools
+- Bulk VIP guest registration through CSV uploads.
+- Automatic placeholder account creation for guests without existing accounts.
+- Per-row validation and error reporting during imports.
+- Waitlist management with automatic promotion when tickets become available.
 
-## ✨ Features
+### Background Processing
+- Celery integration with Redis.
+- Asynchronous waitlist promotion and refund-related processing.
+- Management command for expiring reservations.
+- Support for scheduled reservation cleanup.
 
-### 👤 Accounts (`apps.accounts`)
-- Signup / login / logout with Django's hardened auth.
-- Role-based profiles: **Organizer** or **Attendee**.
-- `organizer_required` decorator guards all organizer-only views.
+## Technical Implementation
 
-### 📅 Events & Venues (`apps.events`)
-- Organizers manage venues (with capacity) and events (draft / published / cancelled).
-- Capacity chain enforced: an event can't exceed its venue, and a venue can't be shrunk below an existing event's allocation.
-- Public browse shows only **published** events.
-- **Waitlist** — attendees can join a waitlist when an event is sold out; entries are promoted automatically when tickets are refunded.
-- **Bulk VIP import** — organizers can upload a CSV (`email`, `full_name`, `ticket_type`) to pre-register VIP guests. The importer creates inactive placeholder accounts and allocates tickets directly, skipping duplicate or invalid rows with per-row error reporting.
+### Concurrency Control
 
-### 🛒 Tickets, Cart & Holds (`apps.tickets`)
-- **Ticket tiers** — organizers define multiple price tiers per event with per-tier quantities.
-- **Cart with 10-minute holds** — reserving tickets locks them for 10 minutes; an `expire_reservations` management command releases expired holds.
-- **Concurrency-safe reservations** — threaded stress tests prove only one of four simultaneous buyers gets the last ticket.
-- **Capacity guardrails** — a tier can't be trimmed below `sold + active holds`, and tier totals can't exceed event capacity.
+SQLite does not provide effective row-level locking through Django's `select_for_update()`. Consequently, simply reading ticket availability inside a transaction is insufficient to prevent concurrent reservations from exceeding the available inventory.
 
-### 🧾 Checkout & QR Codes
-- **Atomic checkout** — converts every active cart hold into real `Ticket` records inside a single transaction; a duplicate click or an expired hold is rejected, not double-charged.
-- **Unique ticket codes** — `secrets.token_urlsafe(24)` with a collision loop.
-- **Per-ticket QR PNGs** — generated with `qrcode`, stored under `media/qr/`, viewable on each ticket's detail page.
-- **My Tickets** — attendee dashboard listing every purchased ticket with status and QR.
-
-### ✅ Event Check-In
-- **Single check-in** — organizers scan or enter a QR code to mark a ticket as used.
-- **Bulk check-in** — scan multiple QR codes in one session; results show per-ticket status in real time.
-
-### ⚙️ Background Tasks (Celery + Redis)
-- Celery is wired up with Redis as both broker and result backend.
-- Used for async processing of waitlist promotions and refund handling (`apps/events/tasks.py`).
-- Management command `expire_reservations` handles hold cleanup and can be scheduled via cron or Celery Beat.
-
----
-
-## 🧱 Architecture
-
-```
-ticketing_platform/
-├── manage.py
-├── requirements.txt
-├── celery.py                # Celery app configuration
-├── config/                  # project config
-│   ├── settings.py          # SQLite, dual template engines, media, Celery, test DB
-│   ├── urls.py              # includes apps + dev media serving
-│   └── jinja2.py            # Jinja2 environment with url()/static globals
-├── apps/
-│   ├── accounts/            # Profile (roles), signup/login/logout, decorators
-│   ├── events/              # Venue, Event, WaitlistEntry; bulk import; check-in views
-│   └── tickets/             # TicketType, Reservation, Ticket + services
-├── templates/jinja2/        # Jinja2 templates
-└── static/css/              # styles.css — single stylesheet
-```
-
-### The concurrency trick
-
-SQLite's `select_for_update()` is a no-op, so on SQLite the file-level write lock is only taken at **commit time** — meaning two concurrent reservations could both read stale availability and oversell. TickIt works around this:
+TickIt uses a write-lock-first approach. Before checking availability, it performs a no-op update on the relevant ticket category. This acquires SQLite's reserved write lock before the availability check, serializing competing write operations.
 
 ```python
 with transaction.atomic():
-    # 1. No-op UPDATE takes the SQLite RESERVED write lock immediately,
-    #    serializing concurrent writes on the same tier.
     TicketType.objects.filter(pk=ticket_type_id).update(
         quantity_sold=F("quantity_sold")
     )
-    # 2. Only now is it safe to read availability and reserve.
-    ticket_type = TicketType.objects.select_for_update().get(pk=ticket_type_id)
-    ...
+
+    ticket_type = TicketType.objects.select_for_update().get(
+        pk=ticket_type_id
+    )
+
+    # Check availability and create reservation
 ```
 
-The same pattern is used in `checkout_cart` — lock first, then convert holds → tickets.
+The same approach is applied during checkout to protect the conversion of active reservations into tickets.
 
-### Data model
+### Capacity Validation
 
-| Model | Notes |
+Capacity is validated at multiple levels:
+
+- Venue capacity must accommodate the event allocation.
+- Event allocation must accommodate the combined ticket allocations.
+- Ticket quantities cannot be reduced below sold tickets and active reservations.
+
+These checks are implemented at the model and service levels.
+
+### Ticket Generation
+
+Each ticket is assigned a unique token generated using `secrets.token_urlsafe(24)`. A collision check ensures that the generated code is not already present in the database.
+
+QR images are generated using the `qrcode` library and stored in the application's media directory.
+
+## Architecture
+
+```text
+ticketing_platform/
+├── manage.py
+├── requirements.txt
+├── celery.py
+├── config/
+│   ├── settings.py
+│   ├── urls.py
+│   └── jinja2.py
+├── apps/
+│   ├── accounts/
+│   │   ├── models.py
+│   │   ├── views.py
+│   │   └── decorators.py
+│   ├── events/
+│   │   ├── models.py
+│   │   ├── views.py
+│   │   └── tasks.py
+│   └── tickets/
+│       ├── models.py
+│       ├── views.py
+│       └── services.py
+├── templates/
+│   └── jinja2/
+└── static/
+    └── css/
+```
+
+## Data Model
+
+| Model | Responsibility |
 |---|---|
-| `Profile` | OneToOne to `auth.User`; `role` ∈ organizer / attendee |
-| `Venue` | `max_capacity`, owned by an organizer |
-| `Event` | `allocated_capacity` ≤ venue capacity; status draft/published/cancelled |
-| `TicketType` | per-event pricing tier; `quantity_total` / `quantity_sold` |
-| `Reservation` | cart hold; `quantity`, `expires_at` (10 min), status active/expired/converted |
-| `Ticket` | `unique_code` (unique), `qr_image`, status active/used/refunded/cancelled, `purchased_at` |
-| `WaitlistEntry` | email + optional user FK; `position`, status waiting/promoted |
+| Profile | User roles and profile information |
+| Venue | Venue details and maximum capacity |
+| Event | Event information, organizer, allocation, and status |
+| TicketType | Ticket categories, pricing, and inventory |
+| Reservation | Temporary ticket holds and expiration |
+| Ticket | Individual ticket records and QR images |
+| WaitlistEntry | Waitlist position and promotion status |
 
----
+## Tech Stack
 
-## 🚀 Getting Started
+| Technology | Purpose |
+|---|---|
+| Python 3.14 | Application language |
+| Django 6.1 | Backend framework and ORM |
+| Jinja2 3.1.6 | Template rendering |
+| SQLite | Database |
+| Celery 5.6.3 | Background task processing |
+| Redis 8.1.0 | Celery broker and result backend |
+| qrcode 8.2 | QR code generation |
+| Pillow 12.3.0 | Image processing |
+
+## Getting Started
 
 ### Prerequisites
-- Python **3.14**
-- **Redis** running locally on port 6379 (required for Celery; install via your OS package manager or `docker run -p 6379:6379 redis`)
 
-### 1. Clone & set up
+- Python 3.14
+- Redis (required for Celery tasks)
+
+### Installation
+
+Clone the repository:
 
 ```bash
 git clone https://github.com/shlok-angale/Tick-It.git
 cd Tick-It/ticketing_platform
+```
 
+Create and activate a virtual environment:
+
+```bash
 python -m venv .venv
 
-# macOS/Linux:
-source .venv/bin/activate
-# Windows:
+# Windows
 .venv\Scripts\activate
 
+# Linux / macOS
+source .venv/bin/activate
+```
+
+Install dependencies:
+
+```bash
 pip install -r requirements.txt
 ```
 
-### 2. Prepare the database
+### Database Setup
 
 ```bash
 python manage.py migrate
-python manage.py createsuperuser   # e.g. admin / admin12345
+python manage.py createsuperuser
 ```
 
-### 3. Run the development server
+### Start the Development Server
 
 ```bash
 python manage.py runserver
 ```
 
-Visit **http://127.0.0.1:8000/** — sign up, choose the **Organizer** role, create a venue + published event + ticket tiers, then log in as an attendee to hold tickets and check out.
+Open http://127.0.0.1:8000/ in your browser.
 
-### 4. Run the Celery worker (optional — required for async task processing)
+### Start the Celery Worker
 
-In a separate terminal, with the virtualenv active:
+In a separate terminal:
 
 ```bash
 celery -A ticketing_platform worker --loglevel=info
 ```
 
-### 5. Expire stale holds
+### Expire Reservations
 
-Run manually or schedule via cron / Celery Beat:
+Run the following command to release expired reservations:
 
 ```bash
 python manage.py expire_reservations
 ```
 
-### 6. Bulk import VIP guests
+This command can also be scheduled using cron or Celery Beat.
 
-Prepare a CSV with the following columns:
+### Import VIP Guests
 
-```
+Upload a CSV file through the organizer's event management page.
+
+Expected format:
+
+```csv
 email,full_name,ticket_type
 alice@example.com,Alice Johnson,GA
 bob@example.com,Bob Smith,VIP
 ```
 
-`ticket_type` is optional — if omitted, the first available tier is used. Upload via the **Bulk Import VIP Guests** button on the organizer event detail page.
+The `ticket_type` column is optional. When omitted, the importer uses the first available ticket category.
 
----
+## Testing
 
-## 🧪 Testing
+Run the test suite:
 
 ```bash
-# macOS/Linux:
 python manage.py test
+```
 
-# Windows — remove stale test DB first (file-lock quirk):
+On Windows, remove a stale test database if necessary:
+
+```powershell
 Remove-Item test_db.sqlite3 -ErrorAction SilentlyContinue
 python manage.py test
 ```
 
-**61 tests** — covering the capacity chain, tier guardrails, concurrency stress (4 threads racing for the last ticket), checkout conversion, duplicate-checkout protection, expired-hold rejection, QR generation, waitlist promotion, and view flows. The test suite uses a real file-based SQLite DB so threaded tests genuinely exercise locking.
+The project currently includes **61 tests** covering:
 
----
+- Venue and event capacity validation.
+- Ticket allocation constraints.
+- Concurrent reservation attempts.
+- Checkout and reservation conversion.
+- Duplicate checkout prevention.
+- Expired reservation handling.
+- QR code generation.
+- Waitlist promotion.
+- Organizer and attendee workflows.
 
-## 🛠️ Tech Stack
+Concurrency tests use a file-based SQLite database and multiple threads to exercise simultaneous reservation attempts.
 
-| Library | Version | Purpose |
-|---|---|---|
-| Django | 6.1 | ORM, auth, admin, migrations, views |
-| Jinja2 | 3.1.6 | Template engine for all app templates |
-| qrcode | 8.2 | QR code PNG generation |
-| Pillow | 12.3.0 | Image processing (required by qrcode) |
-| Celery | 5.6.3 | Async task queue |
-| Redis | 8.1.0 | Celery broker & result backend |
-| SQLite | — | Lightweight single-file database |
+## License
 
----
-
-## 📄 License
-
-MIT
+This project is licensed under the MIT License.
